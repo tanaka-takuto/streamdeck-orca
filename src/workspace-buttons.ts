@@ -73,6 +73,7 @@ const styles: Record<
 };
 const feedbackLabels: Record<string, [string, KeyIcon]> = {
   登録まで長押し: ["登録待ち", "spinner"],
+  解除まで長押し: ["解除待ち", "spinner"],
   移動待ち: ["判定待ち", "pause"],
   選択WSを取得中: ["WS取得中", "spinner"],
   登録を保存中: ["保存中", "spinner"],

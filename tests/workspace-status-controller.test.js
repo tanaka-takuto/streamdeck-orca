@@ -1207,3 +1207,166 @@ for (const kind of ["offline", "runtime"]) {
     assert.ok(view.error || view.linkError);
   });
 }
+
+const assignment = (id) => ({
+  workspaceButtonVersion: 1,
+  workspace: {
+    workspaceId: id,
+    workspaceName: id.toUpperCase(),
+    instanceId: id,
+    hostId: "local",
+  },
+});
+
+test("明示解除は表示中の割当だけを未割当に戻す", async (t) => {
+  const f = fixture(t);
+  const key = f.key("x", { ...assignment("a"), extra: "keep" });
+  await f.bind(key);
+  const view = await f.controller.view("x");
+  await f.controller.unassign("x", view.revision);
+  assert.deepEqual(key.settings, { workspaceButtonVersion: 1, extra: "keep" });
+  assert.deepEqual(f.effects, []);
+});
+
+for (const occupied of [false, true]) {
+  test(
+    occupied ? "長押しで割当を入れ替える" : "長押しで空きキーに割当を移動する",
+    async (t) => {
+      const f = fixture(t);
+      const source = f.key("from", { ...assignment("a"), extra: "source" });
+      const target = f.key("to", {
+        ...(occupied ? assignment("b") : { workspaceButtonVersion: 1 }),
+        extra: "target",
+      });
+      await f.bind(source);
+      await f.bind(target);
+      f.controller.down("to");
+      await f.advance(700);
+      f.controller.up("to");
+      assert.deepEqual(target.settings, {
+        ...assignment("a"),
+        extra: "target",
+      });
+      assert.deepEqual(source.settings, {
+        ...(occupied ? assignment("b") : { workspaceButtonVersion: 1 }),
+        extra: "source",
+      });
+      assert.deepEqual(f.effects, []);
+    },
+  );
+}
+
+test("解除要求の表示後に割当が変わったら、新しい割当を解除しない", async (t) => {
+  const f = fixture(t);
+  const key = f.key("x", assignment("a"));
+  await f.bind(key);
+  const view = await f.controller.view("x");
+  key.patch(assignment("b"));
+  await f.bind(key);
+  await f.controller.unassign("x", view.revision);
+  assert.deepEqual(key.settings, assignment("b"));
+});
+
+test("二つ目の書込み後に読戻しが失敗すると両方を復元する", async (t) => {
+  const f = fixture(t);
+  const source = f.key("from", assignment("a"));
+  const target = f.key("to", assignment("b"));
+  await f.bind(source);
+  await f.bind(target);
+  let writes = 0;
+  f.onWrite(() => {
+    if (++writes === 2) f.failRead();
+  });
+  f.controller.down("to");
+  await f.advance(700);
+  f.controller.up("to");
+  assert.equal(writes, 4);
+  assert.deepEqual(source.settings, assignment("a"));
+  assert.deepEqual(target.settings, assignment("b"));
+  assert.deepEqual(f.effects, []);
+  assert.match(f.errors.at(-1)[1], /read failed/u);
+});
+
+test("設定項目の順番だけが変わっても保存を確認できる", async (t) => {
+  const f = fixture(t);
+  const key = f.key("to", { workspaceButtonVersion: 1 });
+  await f.bind(key);
+  f.onWrite(({ workspace }) => {
+    key.patch({
+      workspace: Object.fromEntries(Object.entries(workspace).reverse()),
+    });
+  });
+  f.controller.down("to");
+  await f.advance(700);
+  f.controller.up("to");
+  assert.deepEqual(key.settings, assignment("a"));
+  assert.match(f.images.at(-1)[1], /登録済/u);
+});
+
+test("候補の移動元が複数あるときはどのキーも変更しない", async (t) => {
+  const f = fixture(t);
+  const x = f.key("x", assignment("a"));
+  const y = f.key("y", assignment("a"));
+  const target = f.key("to", assignment("b"));
+  await f.bind(x);
+  await f.bind(y);
+  await f.bind(target);
+  f.controller.down("to");
+  await f.advance(700);
+  f.controller.up("to");
+  assert.deepEqual(x.settings, assignment("a"));
+  assert.deepEqual(y.settings, assignment("a"));
+  assert.deepEqual(target.settings, assignment("b"));
+  assert.match(f.errors.at(-1)[1], /複数/u);
+});
+
+test("入れ替えの二つ目の読戻しが古い場合は再確認して両方を復元する", async (t) => {
+  const f = fixture(t);
+  const source = f.key("from", assignment("a"));
+  const target = f.key("to", assignment("b"));
+  await f.bind(source);
+  await f.bind(target);
+  const getSourceSettings = source.getSettings;
+  let writes = 0;
+  f.onWrite(() => {
+    if (++writes !== 2) return;
+    source.getSettings = async () => {
+      source.getSettings = getSourceSettings;
+      return assignment("a");
+    };
+  });
+  f.controller.down("to");
+  await f.advance(700);
+  f.controller.up("to");
+  assert.deepEqual(source.settings, assignment("a"));
+  assert.deepEqual(target.settings, assignment("b"));
+  assert.equal(writes, 4);
+  assert.match(f.errors.at(-1)[1], /保存を確認できません/u);
+});
+
+test("短押し後の二押し目を長押しすると、そのキーだけ解除し、移動やリンク起動は行わない", async (t) => {
+  const f = fixture(t);
+  const target = f.key("target", { ...assignment("a"), extra: "keep" });
+  const other = f.key("other", assignment("b"));
+  await f.bind(target);
+  await f.bind(other);
+  f.selection(() => {
+    throw Error("解除でOrcaの選択を読み込まない");
+  });
+  f.controller.down("target");
+  f.controller.up("target");
+  await f.advance(100);
+  f.controller.down("target");
+  await f.advance(699);
+  assert.equal(target.settings.workspace.workspaceId, "a");
+  await f.advance(1);
+  f.controller.up("target");
+  await f.advance(500);
+  assert.deepEqual(target.settings, {
+    workspaceButtonVersion: 1,
+    extra: "keep",
+  });
+  assert.deepEqual(other.settings, assignment("b"));
+  assert.deepEqual(f.effects, []);
+  assert.deepEqual(f.errors, []);
+});

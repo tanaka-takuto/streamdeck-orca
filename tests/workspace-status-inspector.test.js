@@ -226,3 +226,26 @@ test("進行中の起動要求を0件の完了結果と混同しない", () => {
   );
   assert.match(f.nodes.get("link-result").textContent, /起動要求中.*0.*3/u);
 });
+
+test("割当解除は表示中の割当のリビジョンを送信し、未割当の応答後は解除できない", () => {
+  const f = fixture();
+  f.deliver(view());
+  assert.equal(f.nodes.get("unassign").disabled, false);
+  f.click("unassign");
+  assert.equal(f.sent.at(-1).payload.type, "unassign-workspace-button");
+  assert.equal(f.sent.at(-1).payload.revision, "rev-A");
+  assert.equal(f.nodes.get("unassign").disabled, true);
+  const requestId = f.request();
+  f.settings({ workspaceButtonVersion: 1 });
+  assert.equal(f.request(), requestId);
+  f.deliver(
+    view("A", {
+      workspace: undefined,
+      workspaceIdentity: undefined,
+      workspaceName: "未割当",
+      status: "unassigned",
+    }),
+  );
+  assert.equal(f.nodes.get("unassign").disabled, true);
+  assert.equal(f.nodes.get("workspace-name").textContent, "未割当");
+});

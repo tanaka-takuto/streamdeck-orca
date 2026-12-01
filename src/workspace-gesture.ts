@@ -2,7 +2,7 @@ import type { Diagnostic } from "./diagnostics";
 /** Release-to-second-down interval; the second press may itself become a hold. */
 export const DOUBLE_CLICK_MS = 500;
 export const LONG_PRESS_MS = 700;
-export type WorkspaceGestureKind = "short" | "double" | "long";
+export type WorkspaceGestureKind = "short" | "double" | "long" | "unassign";
 export class WorkspaceGesture {
   private hold?: ReturnType<typeof setTimeout>;
   private click?: ReturnType<typeof setTimeout>;
@@ -35,10 +35,11 @@ export class WorkspaceGesture {
     this.second = this.click !== undefined;
     clearTimeout(this.click);
     this.click = undefined;
-    this.feedback("登録まで長押し");
+    const holdKind = this.second ? "unassign" : "long";
+    this.feedback(this.second ? "解除まで長押し" : "登録まで長押し");
     this.hold = setTimeout(() => {
       this.consumed = true;
-      this.run("long");
+      this.run(holdKind);
     }, LONG_PRESS_MS);
   }
   up(): void {
