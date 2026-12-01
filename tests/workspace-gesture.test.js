@@ -61,16 +61,18 @@ test("700ms成立時に一回だけ長押し・離しても移動しない", asy
     ["long"],
   );
 });
-test("二押目を長押しすると登録だけ・キャンセル後は遅い要求も無効", async (t) => {
+test("二押目を長押しすると解除だけ・キャンセル後は遅い要求も無効", async (t) => {
   const f = fixture(t);
   f.g.down();
   f.g.up();
   t.mock.timers.tick(100);
   f.g.down();
-  t.mock.timers.tick(700);
+  t.mock.timers.tick(699);
+  assert.equal(f.calls.length, 0);
+  t.mock.timers.tick(1);
   await tick();
   f.g.up();
-  assert.equal(f.calls[0].kind, "long");
+  assert.equal(f.calls[0].kind, "unassign");
   f.g.cancel();
   assert.equal(f.calls[0].current(), false);
   f.g.down();

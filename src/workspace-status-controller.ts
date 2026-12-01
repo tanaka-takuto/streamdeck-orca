@@ -67,7 +67,7 @@ type Binding = {
   feedbackTimer?: ReturnType<typeof setTimeout>;
   error?: string;
   notice?: string;
-  operating?: WorkspaceGestureKind | "unassign";
+  operating?: WorkspaceGestureKind;
   unassigning?: Promise<void>;
   pressReady?: boolean;
   linkResult?: LinkResult;
@@ -76,8 +76,21 @@ type Client = Pick<
   OrcaClient,
   "selectedWorkspace" | "snapshot" | "references" | "focusWorkspace"
 >;
-const same = (a: unknown, b: unknown) =>
-  JSON.stringify(a) === JSON.stringify(b);
+const settingsJson = (value: unknown) =>
+  JSON.stringify(value, (_key, entry) =>
+    entry && typeof entry === "object" && !Array.isArray(entry)
+      ? Object.fromEntries(
+          Object.keys(entry)
+            .sort()
+            .map((key) => [key, entry[key]]),
+        )
+      : entry,
+  );
+const same = (a: unknown, b: unknown) => settingsJson(a) === settingsJson(b);
+const matchesAssignment = (saved: ButtonWorkspace, selected: ButtonWorkspace) =>
+  saved.workspaceId === selected.workspaceId &&
+  (saved.hostId ?? "local") === (selected.hostId ?? "local") &&
+  (!saved.instanceId || saved.instanceId === selected.instanceId);
 const targetFields = (s: WorkspaceButtonSettings) => [
   s.workspaceButtonVersion,
   s.workspace,
@@ -123,6 +136,7 @@ export class WorkspaceStatusController {
   private operationSequence = 0;
   private readonly buttons: WorkspaceButtons;
   private navigationVersion = 0;
+  private registering = false;
   private readonly saves = new Map<string, Promise<void>>();
   constructor(
     private readonly monitor: WorkspaceMonitor,
@@ -416,84 +430,190 @@ export class WorkspaceStatusController {
     );
     void b.key.showAlert();
   }
+  async unassign(id: string, revision: string): Promise<void> {
+    const b = this.bindings.get(id);
+    if (!b?.ready || !this.current(b) || b.operating) return;
+    if (!savedWorkspace(b.settings.workspace)) return;
+    if (revision !== settingsJson(targetFields(b.settings))) {
+      this.fail(
+        b,
+        new Error("割当が変わりました。対象を確認してから解除してください。"),
+        "保存失敗",
+      );
+      return;
+    }
+    b.gesture.cancel();
+    b.operating = "unassign";
+    b.notice = undefined;
+    try {
+      await this.clearAssignment(b, () => this.current(b));
+    } catch (error) {
+      this.fail(b, error, "保存失敗");
+    } finally {
+      b.operating = undefined;
+    }
+  }
+
+  private async clearAssignment(
+    b: Binding,
+    current: () => boolean,
+  ): Promise<void> {
+    if (!savedWorkspace(b.settings.workspace)) {
+      this.feedback(b);
+      return;
+    }
+    this.feedback(b, "割当を解除中");
+    await this.save(b, { workspaceButtonVersion: 1 }, current);
+    if (current() && !b.settings.workspace) {
+      b.notice = "割当を解除しました。";
+      this.feedback(b);
+    }
+  }
+
   private save(
     b: Binding,
     next: WorkspaceButtonSettings,
     current: () => boolean,
     validate?: () => Promise<void>,
+    peer?: { binding: Binding; next: WorkspaceButtonSettings },
   ): Promise<void> {
-    const previous = this.saves.get(b.key.id) ?? Promise.resolve();
-    const pending = previous
-      .catch(() => {})
-      .then(() => this.performSave(b, next, current, validate));
-    this.saves.set(b.key.id, pending);
+    const ids = [b.key.id, ...(peer ? [peer.binding.key.id] : [])];
+    const previous = ids.map((id) => this.saves.get(id)?.catch(() => {}));
+    const pending = Promise.all(previous).then(() =>
+      this.performSave(
+        [{ binding: b, next }, ...(peer ? [peer] : [])],
+        current,
+        validate,
+      ),
+    );
+    for (const id of ids) this.saves.set(id, pending);
     const cleanup = () => {
-      if (this.saves.get(b.key.id) === pending) this.saves.delete(b.key.id);
+      for (const id of ids) {
+        if (this.saves.get(id) === pending) this.saves.delete(id);
+      }
     };
     void pending.then(cleanup, cleanup);
     return pending;
   }
+
   private async performSave(
-    b: Binding,
-    next: WorkspaceButtonSettings,
+    changes: readonly { binding: Binding; next: WorkspaceButtonSettings }[],
     current: () => boolean,
     validate?: () => Promise<void>,
   ): Promise<void> {
+    const stages: {
+      binding: Binding;
+      latest: WorkspaceButtonSettings;
+      value: WorkspaceButtonSettings;
+      confirmed?: WorkspaceButtonSettings;
+    }[] = [];
     if (!current()) return;
-    const latest = await b.key.getSettings();
-    if (!current()) return;
-    if (!same(targetFields(latest), targetFields(b.settings)))
-      throw new Error("ボタン設定が変わりました。もう一度操作してください。");
-    // Only owned fields are patched; unrelated fields always come from the last read.
-    const value = {
-      ...latest,
-      workspaceButtonVersion: next.workspaceButtonVersion,
-      workspace: next.workspace,
-      reference: next.reference,
-    };
-    delete value.controlId;
-    if (!next.workspace) delete value.workspace;
-    if (!next.reference) delete value.reference;
+    for (const { binding, next } of changes) {
+      const latest = await binding.key.getSettings();
+      if (!current()) return;
+      if (!same(targetFields(latest), targetFields(binding.settings)))
+        throw new Error("ボタン設定が変わりました。もう一度操作してください。");
+      const value = {
+        ...latest,
+        workspaceButtonVersion: next.workspaceButtonVersion,
+      };
+      delete value.controlId;
+      if (next.workspace) value.workspace = next.workspace;
+      else delete value.workspace;
+      if (next.reference) value.reference = next.reference;
+      else delete value.reference;
+      stages.push({ binding, latest, value });
+    }
     if (validate) await validate();
     if (!current()) return;
-    b.pending = value;
-    let wrote = false;
+
+    const attempted: typeof stages = [];
     try {
-      await b.key.setSettings(value);
-      wrote = true;
-      const confirmed = await b.key.getSettings();
-      if (!same(targetFields(confirmed), targetFields(value))) {
-        // A concurrent explicit settings update wins; never roll it back.
-        wrote = false;
-        throw new Error(
-          "割当の保存を確認できません。設定を更新して確認してください。",
-        );
-      }
-      if (!current()) throw new Error("登録操作を中止しました。");
-      if (!same(b.settings.workspace, confirmed.workspace))
-        b.linkResult = undefined;
-      b.settings = confirmed;
-      b.error = undefined;
-      this.draw(b);
-    } catch (error) {
-      if (wrote) {
-        // A sent write is not success. Restore and read back the previous assignment.
-        b.pending = latest;
-        try {
-          await b.key.setSettings(latest);
-          const restored = await b.key.getSettings();
-          if (!same(targetFields(restored), targetFields(latest)))
-            throw new Error();
-        } catch {
-          b.ready = false;
+      for (const stage of stages) {
+        const { binding, value } = stage;
+        if (attempted.length) {
+          const latest = await binding.key.getSettings();
+          if (!current()) throw new Error("登録操作を中止しました。");
+          if (!same(latest, stage.latest))
+            throw new Error(
+              "ボタン設定が変わりました。もう一度操作してください。",
+            );
+        }
+        binding.pending = value;
+        attempted.push(stage);
+        await binding.key.setSettings(value);
+        stage.confirmed = await binding.key.getSettings();
+        if (!same(targetFields(stage.confirmed), targetFields(value))) {
+          // 入れ替えでは読み戻した値が古い可能性もあるため、復元前に全書込先を再確認する。
+          if (stages.length === 1) attempted.pop();
           throw new Error(
-            "保存結果不明：元の割当の復元を確認できません。設定画面を開き直してください。",
+            "割当の保存を確認できません。設定を更新して確認してください。",
           );
         }
+        if (!current()) throw new Error("登録操作を中止しました。");
+      }
+      for (const { binding, confirmed } of stages) {
+        if (!confirmed) continue;
+        if (!same(binding.settings.workspace, confirmed.workspace)) {
+          binding.linkResult = undefined;
+          binding.pressReady = false;
+        }
+        binding.settings = confirmed;
+        binding.error = undefined;
+        this.draw(binding);
+      }
+    } catch (error) {
+      let restoreFailed = false;
+      for (const { binding, value, latest } of attempted.reverse()) {
+        try {
+          const actual = await binding.key
+            .getSettings()
+            .catch((readError: unknown) => {
+              if (stages.length === 1 && this.current(binding)) return value;
+              throw readError;
+            });
+          if (same(targetFields(actual), targetFields(latest))) continue;
+          if (!same(targetFields(actual), targetFields(value)))
+            throw new Error();
+          const restored = { ...actual };
+          for (const field of [
+            "workspaceButtonVersion",
+            "workspace",
+            "reference",
+            "controlId",
+          ] as const) {
+            if (field in latest)
+              Object.assign(restored, { [field]: latest[field] });
+            else delete restored[field];
+          }
+          binding.pending = restored;
+          await binding.key.setSettings(restored);
+          if (
+            !same(
+              targetFields(await binding.key.getSettings()),
+              targetFields(latest),
+            )
+          )
+            throw new Error();
+        } catch {
+          restoreFailed = true;
+          // 後のキーの状態が不明なまま先のキーを戻すと、移動対象が両方から消え得る。
+          break;
+        }
+      }
+      if (restoreFailed) {
+        const message =
+          "保存結果不明：元の割当の復元を確認できません。キーのあるページを開き直してください。";
+        for (const { binding } of attempted) {
+          binding.ready = false;
+          binding.error = message;
+          this.feedback(binding, "保存結果不明");
+        }
+        throw new Error(message);
       }
       throw error;
     } finally {
-      b.pending = undefined;
+      for (const { binding } of stages) binding.pending = undefined;
     }
   }
   private async execute(
@@ -510,23 +630,36 @@ export class WorkspaceStatusController {
       b.error = undefined;
     }
     const navigationCurrent =
-      kind === "long" ? () => true : this.beginNavigation();
+      kind === "short" || kind === "double"
+        ? this.beginNavigation()
+        : () => true;
     let runtimeId = b.runtimeId;
     const current = () =>
       this.current(b) &&
       gestureCurrent() &&
       navigationCurrent() &&
-      !this.monitor.state.error &&
-      (!runtimeId ||
-        !this.monitor.state.snapshot ||
-        this.monitor.state.snapshot.runtimeId === runtimeId);
+      (kind === "unassign" ||
+        (!this.monitor.state.error &&
+          (!runtimeId ||
+            !this.monitor.state.snapshot ||
+            this.monitor.state.snapshot.runtimeId === runtimeId)));
     const started = Date.now();
     let failed = false;
+    let registrationStarted = false;
+    let source: Binding | undefined;
     b.operationId = operationId;
     this.trace(b, "workspace.gesture.started", { kind });
     try {
       if (!current()) return;
+      if (kind === "unassign") {
+        await this.clearAssignment(b, current);
+        return;
+      }
       if (kind === "long") {
+        if (this.registering)
+          throw new Error("別のキーで登録中です。完了後に長押ししてください。");
+        this.registering = true;
+        registrationStarted = true;
         this.feedback(b, "選択WSを取得中");
         const selected = await this.client.selectedWorkspace();
         if (!current()) return;
@@ -547,20 +680,70 @@ export class WorkspaceStatusController {
           },
         };
         delete next.reference;
+        const sources = [...this.bindings.values()].filter(
+          (other) =>
+            other !== b &&
+            other.key.device?.id === b.key.device?.id &&
+            savedWorkspace(other.settings.workspace) &&
+            matchesAssignment(other.settings.workspace, next.workspace),
+        );
+        if (
+          b.settings.workspace &&
+          matchesAssignment(b.settings.workspace, next.workspace)
+        )
+          sources.length = 0;
+        if (sources.length > 1)
+          throw new Error(
+            "同じWSが複数のキーに割当済みです。不要な割当を解除してから長押ししてください。",
+          );
+        source = sources[0];
+        if (
+          source &&
+          (!source.ready || source.operating || !this.current(source))
+        ) {
+          source = undefined;
+          throw new Error(
+            "移動元のキーを操作中です。完了後に長押ししてください。",
+          );
+        }
+        const transfer = source;
+        if (transfer) {
+          transfer.gesture.cancel();
+          transfer.operating = "long";
+          transfer.notice = undefined;
+          this.feedback(transfer, "登録を保存中");
+        }
+        const transferCurrent = () =>
+          current() && (!transfer || this.current(transfer));
         this.feedback(b, "登録を保存中");
-        await this.save(b, next, current, async () => {
-          const check = await this.client.selectedWorkspace();
-          if (
-            check.runtimeId !== selected.runtimeId ||
-            check.workspace.id !== selected.workspace.id ||
-            check.workspace.instanceId !== selected.workspace.instanceId ||
-            check.workspace.hostId !== selected.workspace.hostId
-          )
-            throw new Error(
-              "選択WSまたは実行環境が変わりました。元の割当を維持します。",
-            );
-        });
-        if (current()) {
+        await this.save(
+          b,
+          next,
+          transferCurrent,
+          async () => {
+            const check = await this.client.selectedWorkspace();
+            if (
+              check.runtimeId !== selected.runtimeId ||
+              check.workspace.id !== selected.workspace.id ||
+              check.workspace.instanceId !== selected.workspace.instanceId ||
+              check.workspace.hostId !== selected.workspace.hostId
+            )
+              throw new Error(
+                "選択WSまたは実行環境が変わりました。元の割当を維持します。",
+              );
+          },
+          transfer
+            ? {
+                binding: transfer,
+                next: {
+                  workspaceButtonVersion: 1,
+                  workspace: b.settings.workspace,
+                  reference: b.settings.reference,
+                },
+              }
+            : undefined,
+        );
+        if (transferCurrent()) {
           this.feedback(b, "登録完了", true);
           await b.key.showOk?.();
         }
@@ -692,7 +875,15 @@ export class WorkspaceStatusController {
         ...errorDetails(error),
       });
       if (current())
-        this.fail(b, error, kind === "long" ? "登録失敗" : "取得失敗");
+        this.fail(
+          b,
+          error,
+          kind === "unassign"
+            ? "保存失敗"
+            : kind === "long"
+              ? "登録失敗"
+              : "取得失敗",
+        );
     } finally {
       this.trace(b, "workspace.gesture.finished", {
         kind,
@@ -711,6 +902,12 @@ export class WorkspaceStatusController {
         notRequested:
           kind === "double" ? b.linkResult?.notRequested.length : undefined,
       });
+      if (registrationStarted) this.registering = false;
+      if (source) {
+        source.operating = undefined;
+        if (source.ready) this.feedback(source);
+        void this.unassignMissing(source);
+      }
       b.operationId = undefined;
       b.operating = undefined;
       void this.unassignMissing(b);
@@ -751,7 +948,7 @@ export class WorkspaceStatusController {
     await this.unassignMissing(b);
     if (!this.current(b)) return undefined;
     const assignment = b.settings.workspace;
-    const revision = JSON.stringify(targetFields(b.settings));
+    const revision = settingsJson(targetFields(b.settings));
     const ws = state.snapshot?.workspaces.find(
       (row) => row.id === assignment?.workspaceId,
     );
@@ -781,7 +978,7 @@ export class WorkspaceStatusController {
       );
       if (
         !this.current(b) ||
-        revision !== JSON.stringify(targetFields(b.settings))
+        revision !== settingsJson(targetFields(b.settings))
       )
         return undefined;
       const latest = this.monitor.state;
@@ -814,7 +1011,7 @@ export class WorkspaceStatusController {
     } catch (error) {
       if (
         !this.current(b) ||
-        revision !== JSON.stringify(targetFields(b.settings))
+        revision !== settingsJson(targetFields(b.settings))
       )
         return undefined;
       return { ...base(), references: [], linkError: (error as Error).message };

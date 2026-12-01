@@ -6,12 +6,15 @@ const links = byId("references");
 const linkStatus = byId("link-status");
 const linkResult = byId("link-result");
 const refresh = byId("refresh");
+const unassign = byId("unassign");
 const message = byId("message");
 let socket;
 let inspectorId;
 let actionId;
 let actionUuid;
 let requestId;
+let revision;
+let unassigning = false;
 let timer;
 let poll;
 const labels = {
@@ -31,29 +34,35 @@ function clearLinks(text) {
   linkResult.textContent = "";
   linkStatus.textContent = text;
 }
-function request() {
-  if (socket?.readyState !== WebSocket.OPEN) return;
+function request(type = "get-workspace-button") {
+  if (socket?.readyState !== WebSocket.OPEN || unassigning) return;
+  unassigning = type === "unassign-workspace-button";
   clearTimeout(timer);
   clearTimeout(poll);
   requestId = `${Date.now()}-${Math.random()}`;
   refresh.disabled = true;
+  unassign.disabled = true;
   socket.send(
     JSON.stringify({
       event: "sendToPlugin",
       context: inspectorId,
       action: actionUuid,
-      payload: { type: "get-workspace-button", requestId },
+      payload: { type, requestId, ...(unassigning ? { revision } : {}) },
     }),
   );
   timer = setTimeout(() => {
     requestId = undefined;
+    unassigning = false;
     refresh.disabled = false;
     status.textContent = "状態不明";
     clearLinks("取得失敗：関連先を確認できません。");
     show("応答を確認できません。状態を更新して確認してください。", true);
   }, 8000);
 }
-refresh.addEventListener("click", request);
+refresh.addEventListener("click", () => request());
+unassign.addEventListener("click", () => {
+  if (!unassign.disabled) request("unassign-workspace-button");
+});
 window.connectElgatoStreamDeckSocket = (
   port,
   uuid,
@@ -94,6 +103,10 @@ window.connectElgatoStreamDeckSocket = (
     clearTimeout(timer);
     requestId = undefined;
     refresh.disabled = false;
+    unassigning = false;
+    revision = p.revision;
+    unassign.disabled =
+      !p.ready || !p.workspace || typeof revision !== "string";
     name.textContent = p.workspaceName;
     const i = p.workspaceIdentity;
     identity.textContent = i
@@ -144,6 +157,8 @@ window.connectElgatoStreamDeckSocket = (
     clearTimeout(poll);
     requestId = undefined;
     refresh.disabled = true;
+    unassign.disabled = true;
+    unassigning = false;
     status.textContent = "状態不明";
     identity.textContent = "接続切断・対象情報は未確認";
     clearLinks("接続切断・関連先は未確認");

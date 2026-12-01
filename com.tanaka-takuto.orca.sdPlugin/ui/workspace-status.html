@@ -16,7 +16,8 @@
       <ul class="gestures">
         <li><strong>短押し</strong>：登録したWSへ移動。指を離してから500ms待ちます。</li>
         <li><strong>ダブル</strong>：指を離して500ms以内にもう一度押し、離すと登録WSに紐づくPR / Issueをすべて開きます。</li>
-        <li><strong>長押し</strong>：700msで画面選択WSを登録。二押目を長押しした場合も登録だけです。</li>
+        <li><strong>長押し</strong>：700msで画面選択WSを登録します。</li>
+        <li><strong>短押しの直後に長押し</strong>：一度離して500ms以内に押し直し、700ms長押しすると、そのキーを未割当に戻します。</li>
       </ul>
       <p class="hint">割当はこのボタン専用です。同じWSを登録した他のボタンとも独立しています。長押し登録でWS移動やAI入力は行いません。</p>
       <section class="reference-legend" aria-label="液晶の関連アイコン">
@@ -33,6 +34,7 @@
         <p id="workspace-name">取得しています…</p>
         <p id="workspace-identity" class="identity"></p>
         <p id="workspace-status"></p>
+        <button id="unassign" type="button" disabled>割当を解除</button>
       </section>
       <section class="selection" aria-label="ダブルで開く関連先">
         <h2 class="selection-label">ダブルで開く関連先（全件）</h2>

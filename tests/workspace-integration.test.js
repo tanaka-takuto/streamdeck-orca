@@ -1012,3 +1012,68 @@ test("SDKダブルで割当WSのPRとIssueを全件開き、旧選択messageと�
   assert.deepEqual(f.switches(), []);
   assert.deepEqual(f.executions(), []);
 });
+
+test("SDK経由で割当を入れ替え、設定画面と二押し目の長押しで解除できる", async (t) => {
+  const f = await fixture(t);
+  const snap = snapshot(["a", "b"]);
+  snap.result.worktrees[0].isActive = true;
+  f.setSnapshot(snap);
+  const settings = (id) => ({
+    workspaceButtonVersion: 1,
+    workspace: { workspaceId: id, workspaceName: id.toUpperCase() },
+  });
+  f.appear("from", "key", undefined, settings("a"));
+  f.appear("to", "key", undefined, settings("b"));
+  await Promise.all([
+    f.wait(imageContains("from", "進行中")),
+    f.wait(imageContains("to", "進行中")),
+  ]);
+  f.send("keyDown", "to", "key");
+  await f.wait((m) => m.event === "showOk" && m.context === "to");
+  f.send("keyUp", "to", "key");
+  const writes = () => f.history.filter((m) => m.event === "setSettings");
+  assert.deepEqual(
+    writes().map((m) => [m.context, m.payload.workspace?.workspaceId]),
+    [
+      ["to", "a"],
+      ["from", "b"],
+    ],
+  );
+
+  f.send("propertyInspectorDidAppear", "from", "key");
+  f.send("sendToPlugin", "from", "key", {
+    type: "get-workspace-button",
+    requestId: "before-clear",
+  });
+  const view = await f.wait(
+    (m) =>
+      m.event === "sendToPropertyInspector" &&
+      m.payload.requestId === "before-clear",
+  );
+  assert.equal(view.payload.workspace.workspaceId, "b");
+  f.send("sendToPlugin", "from", "key", {
+    type: "unassign-workspace-button",
+    requestId: "after-clear",
+    revision: view.payload.revision,
+  });
+  const cleared = await f.wait(
+    (m) =>
+      m.event === "sendToPropertyInspector" &&
+      m.payload.requestId === "after-clear",
+  );
+  assert.equal(cleared.payload.status, "unassigned");
+  assert.deepEqual(writes().at(-1).payload, { workspaceButtonVersion: 1 });
+  assert.equal(writes().length, 3);
+
+  const start = f.history.length;
+  f.send("keyDown", "to", "key");
+  f.send("keyUp", "to", "key");
+  f.send("keyDown", "to", "key");
+  await f.wait(imageContains("to", "未割当"), start);
+  f.send("keyUp", "to", "key");
+  assert.equal(writes().length, 4);
+  assert.equal(writes().at(-1).context, "to");
+  assert.deepEqual(writes().at(-1).payload, { workspaceButtonVersion: 1 });
+  assert.deepEqual(f.switches(), []);
+  assert.deepEqual(f.executions(), []);
+});

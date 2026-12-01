@@ -56,13 +56,21 @@ export class WorkspaceStatusAction extends SingletonAction<WorkspaceButtonSettin
       {
         type: string;
         requestId: string;
+        revision?: string;
       },
       WorkspaceButtonSettings
     >,
   ): Promise<void> {
     const message = ev.payload;
     if (!message || typeof message.requestId !== "string") return;
-    if (message.type !== "get-workspace-button") return;
+    if (message.type === "unassign-workspace-button") {
+      if (
+        typeof message.revision !== "string" ||
+        streamDeck.ui.action?.id !== ev.action.id
+      )
+        return;
+      await workspaceService.status.unassign(ev.action.id, message.revision);
+    } else if (message.type !== "get-workspace-button") return;
     const view = await workspaceService.status.view(ev.action.id);
     if (view && streamDeck.ui.action?.id === ev.action.id)
       await streamDeck.ui.sendToPropertyInspector({
